@@ -1,1172 +1,1112 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import Image from "next/image";
+import { useEffect, useMemo, useRef, useState } from "react";
 
-type Sucursal = "Ciudad Vieja" | "Centro";
-type VistaSucursal = Sucursal | "Ambas";
-type TipoMovimiento = "ingreso" | "salida" | "transferencia" | "actualizacion";
+type LocalId = "Ciudad Vieja" | "Centro";
+type VistaLocal = "Ambas" | LocalId;
+type TipoMov =
+  | "ingreso"
+  | "salida"
+  | "transferencia"
+  | "actualizacion"
+  | "baja";
 
-type Producto = {
-  id: number;
+interface Articulo {
+  id: string;
   nombre: string;
-  categoria: string;
   stockCiudadVieja: number;
   stockCentro: number;
   stockMinimo: number;
-};
+  fechaActualizacionIso?: string;
+}
 
-type Movimiento = {
-  id: number;
-  fechaHora: string;
-  tipo: TipoMovimiento;
-  productoNombre: string;
-  sucursalOrigen?: Sucursal;
-  sucursalDestino?: Sucursal;
+interface Movimiento {
+  id: string;
+  fechaIso: string;
+  tipo: TipoMov;
+  articuloId: string;
+  articuloNombre: string;
+  sucursal: string;
+  responsable: string;
   cantidad: number;
   detalle: string;
-};
+}
 
-const STORAGE_KEY_PRODUCTOS = "inventario_pro_v2_productos";
-const STORAGE_KEY_MOVIMIENTOS = "inventario_pro_v2_movimientos";
+type OperacionActiva =
+  | { tipo: "ingreso"; articulo: Articulo }
+  | { tipo: "salida"; articulo: Articulo }
+  | { tipo: "transferencia"; articulo: Articulo }
+  | null;
+
+const KEY_ARTICULOS = "inv_bases_articulos_v1";
+const KEY_MOVIMIENTOS = "inv_bases_movimientos_v1";
+
+function enteroNoNegativo(val: unknown): number | null {
+  const n = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.floor(n);
+}
+
+function enteroPositivo(val: unknown): number | null {
+  const n = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.floor(n);
+}
+
+function formatearFechaHoraUY(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat("es-UY", {
+    dateStyle: "short",
+    timeStyle: "short",
+  }).format(d);
+}
+
+function escaparCsv(valor: unknown): string {
+  const texto = String(valor ?? "");
+  const seguro = /^[=+\-@\t\r]/.test(texto) ? `'${texto}` : texto;
+  return `"${seguro.replace(/"/g, '""')}"`;
+}
+
+function migrarArticulos(raw: unknown): Articulo[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    const obj = (item && typeof item === "object" ? item : {}) as Record<
+      string,
+      unknown
+    >;
+    return {
+      id: typeof obj.id === "string" && obj.id ? obj.id : crypto.randomUUID(),
+      nombre:
+        typeof obj.nombre === "string" && obj.nombre.trim()
+          ? obj.nombre.trim()
+          : "Artículo sin nombre",
+      stockCiudadVieja: enteroNoNegativo(obj.stockCiudadVieja) ?? 0,
+      stockCentro: enteroNoNegativo(obj.stockCentro) ?? 0,
+      stockMinimo: enteroNoNegativo(obj.stockMinimo) ?? 3,
+      fechaActualizacionIso:
+        typeof obj.fechaActualizacionIso === "string" &&
+        !Number.isNaN(new Date(obj.fechaActualizacionIso).getTime())
+          ? new Date(obj.fechaActualizacionIso).toISOString()
+          : undefined,
+    };
+  });
+}
 
 export default function HomePage() {
-  const [productos, setProductos] = useState<Producto[]>([]);
+  const [articulos, setArticulos] = useState<Articulo[]>([]);
   const [movimientos, setMovimientos] = useState<Movimiento[]>([]);
-  const [listoParaGuardar, setListoParaGuardar] = useState(false);
+  const [hidratado, setHidratado] = useState(false);
 
-  const [vistaSucursal, setVistaSucursal] = useState<VistaSucursal>("Ambas");
+  const [responsable, setResponsable] = useState("Lucía");
+  const [vistaLocal, setVistaLocal] = useState<VistaLocal>("Ambas");
 
-  // Formulario de alta de producto (misma estructura y lógica)
-  const [nombre, setNombre] = useState("");
-  const [categoria, setCategoria] = useState("General");
-  const [cantidadInicial, setCantidadInicial] = useState("");
-  const [sucursalAlta, setSucursalAlta] = useState<Sucursal>("Ciudad Vieja");
-  const [stockMinimo, setStockMinimo] = useState("5");
+  // Alta por sucursal individual (no de a dos)
+  const [nombreNuevo, setNombreNuevo] = useState("");
+  const [sucursalAlta, setSucursalAlta] = useState<LocalId>("Ciudad Vieja");
+  const [cantidadAlta, setCantidadAlta] = useState("0");
 
-  // Ventana modal por artículo para movimientos
-  const [productoOperarId, setProductoOperarId] = useState<number | null>(null);
-  const [tipoMov, setTipoMov] = useState<TipoMovimiento>("ingreso");
-  const [sucursalMov, setSucursalMov] = useState<Sucursal>("Ciudad Vieja");
-  const [sucursalOrigen, setSucursalOrigen] = useState<Sucursal>("Ciudad Vieja");
-  const [sucursalDestino, setSucursalDestino] = useState<Sucursal>("Centro");
-  const [cantidadMov, setCantidadMov] = useState("");
-  const [mensajeMov, setMensajeMov] = useState<string | null>(null);
-  const [errorMov, setErrorMov] = useState(false);
+  // Operación rápida por fila
+  const [operacionActiva, setOperacionActiva] = useState<OperacionActiva>(null);
+  const [localOperacion, setLocalOperacion] = useState<LocalId>("Ciudad Vieja");
+  const [cantidadOperacion, setCantidadOperacion] = useState("1");
+  const inputCantidadRef = useRef<HTMLInputElement | null>(null);
+  const [actualizacionActiva, setActualizacionActiva] =
+    useState<Articulo | null>(null);
+  const [localActualizacion, setLocalActualizacion] =
+    useState<LocalId>("Ciudad Vieja");
+  const [cantidadActualizacion, setCantidadActualizacion] = useState("");
 
-  // Filtros de tabla
+  // Filtros
   const [busqueda, setBusqueda] = useState("");
-  const [soloStockBajo, setSoloStockBajo] = useState(false);
-
-  // Edición en línea
-  const [editandoId, setEditandoId] = useState<number | null>(null);
-  const [editNombre, setEditNombre] = useState("");
-  const [editCategoria, setEditCategoria] = useState("");
-  const [editCiudadVieja, setEditCiudadVieja] = useState("");
-  const [editCentro, setEditCentro] = useState("");
-  const [editMinimo, setEditMinimo] = useState("");
+  const [filtroTipo, setFiltroTipo] = useState<string>("todos");
+  const [aviso, setAviso] = useState("");
 
   useEffect(() => {
     try {
-      const guardadosProd = window.localStorage.getItem(STORAGE_KEY_PRODUCTOS);
-      if (guardadosProd) {
-        const parsedProd = JSON.parse(guardadosProd);
-        if (Array.isArray(parsedProd)) {
-          setProductos(parsedProd);
-        }
-      }
-
-      const guardadosMov = window.localStorage.getItem(STORAGE_KEY_MOVIMIENTOS);
-      if (guardadosMov) {
-        const parsedMov = JSON.parse(guardadosMov);
-        if (Array.isArray(parsedMov)) {
-          setMovimientos(parsedMov);
-        }
-      }
+      const rawArt = localStorage.getItem(KEY_ARTICULOS);
+      setArticulos(migrarArticulos(rawArt ? JSON.parse(rawArt) : null));
+      setMovimientos([]);
     } catch {
-      // Si el almacenamiento no está disponible, se continúa en memoria.
+      setArticulos([]);
+      setMovimientos([]);
     } finally {
-      setListoParaGuardar(true);
+      setHidratado(true);
     }
   }, []);
 
   useEffect(() => {
-    if (!listoParaGuardar) return;
-    try {
-      window.localStorage.setItem(STORAGE_KEY_PRODUCTOS, JSON.stringify(productos));
-      window.localStorage.setItem(STORAGE_KEY_MOVIMIENTOS, JSON.stringify(movimientos));
-    } catch {
-      // Si falla el guardado local, la interfaz sigue funcionando.
+    if (!hidratado) return;
+    localStorage.setItem(KEY_ARTICULOS, JSON.stringify(articulos));
+  }, [articulos, hidratado]);
+
+  useEffect(() => {
+    if (!hidratado) return;
+    localStorage.setItem(KEY_MOVIMIENTOS, JSON.stringify(movimientos));
+  }, [movimientos, hidratado]);
+
+  useEffect(() => {
+    if (vistaLocal === "Ciudad Vieja" || vistaLocal === "Centro") {
+      setSucursalAlta(vistaLocal);
     }
-  }, [productos, movimientos, listoParaGuardar]);
+  }, [vistaLocal]);
 
-  function obtenerStockEnVista(item: Producto): number {
-    if (vistaSucursal === "Ciudad Vieja") return item.stockCiudadVieja;
-    if (vistaSucursal === "Centro") return item.stockCentro;
-    return item.stockCiudadVieja + item.stockCentro;
+  useEffect(() => {
+    if (!operacionActiva) return;
+    inputCantidadRef.current?.focus();
+    inputCantidadRef.current?.select();
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setOperacionActiva(null);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [operacionActiva]);
+
+  useEffect(() => {
+    if (!actualizacionActiva) return;
+    inputCantidadRef.current?.focus();
+    inputCantidadRef.current?.select();
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setActualizacionActiva(null);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [actualizacionActiva]);
+
+  function obtenerResponsable(): string {
+    return responsable.trim() || "Sin especificar";
   }
 
-  function registrarMovimiento(nuevo: Omit<Movimiento, "id" | "fechaHora">) {
-    const fechaHora = new Date().toLocaleString("es-UY", {
-      dateStyle: "short",
-      timeStyle: "short",
-    });
-    setMovimientos((prev) => [
-      { ...nuevo, id: Date.now() + Math.floor(Math.random() * 1000), fechaHora },
-      ...prev,
-    ]);
+  function registrarMovimiento(entry: Omit<Movimiento, "id" | "fechaIso">) {
+    registrarMovimientoConFecha(entry, new Date().toISOString());
   }
 
-  const totalProductos = productos.length;
-  const totalUnidades = productos.reduce((acc, item) => acc + obtenerStockEnVista(item), 0);
-  const cantidadStockBajo = productos.filter(
-    (item) => obtenerStockEnVista(item) <= item.stockMinimo
-  ).length;
-
-  const textoFiltro = busqueda.trim().toLowerCase();
-  const productosFiltrados = productos.filter((item) => {
-    const coincideTexto =
-      !textoFiltro ||
-      item.nombre.toLowerCase().includes(textoFiltro) ||
-      item.categoria.toLowerCase().includes(textoFiltro);
-    const coincideStock = !soloStockBajo || obtenerStockEnVista(item) <= item.stockMinimo;
-    return coincideTexto && coincideStock;
-  });
-
-  const productoOperando =
-    productoOperarId !== null
-      ? productos.find((p) => p.id === productoOperarId) ?? null
-      : null;
-
-  function abrirVentanaOperacion(item: Producto) {
-    setProductoOperarId(item.id);
-    setTipoMov("ingreso");
-    const sucBase: Sucursal = vistaSucursal === "Centro" ? "Centro" : "Ciudad Vieja";
-    setSucursalMov(sucBase);
-    setSucursalOrigen(sucBase);
-    setSucursalDestino(sucBase === "Ciudad Vieja" ? "Centro" : "Ciudad Vieja");
-    setCantidadMov("");
-    setMensajeMov(null);
-    setErrorMov(false);
-  }
-
-  function cerrarVentanaOperacion() {
-    setProductoOperarId(null);
-    setCantidadMov("");
-    setMensajeMov(null);
-    setErrorMov(false);
-  }
-
-  function handleAgregarProducto(e: React.FormEvent) {
-    e.preventDefault();
-
-    const nombreLimpio = nombre.trim();
-    const cantNum = Math.max(0, Number(cantidadInicial) || 0);
-    const minimoNum = Math.max(0, Number(stockMinimo) || 0);
-
-    if (!nombreLimpio) return;
-
-    const nuevoId = Date.now();
-    const nuevoProducto: Producto = {
-      id: nuevoId,
-      nombre: nombreLimpio,
-      categoria: categoria.trim() || "General",
-      stockCiudadVieja: sucursalAlta === "Ciudad Vieja" ? cantNum : 0,
-      stockCentro: sucursalAlta === "Centro" ? cantNum : 0,
-      stockMinimo: minimoNum,
+  function registrarMovimientoConFecha(
+    entry: Omit<Movimiento, "id" | "fechaIso">,
+    fechaIso: string
+  ) {
+    const nuevo: Movimiento = {
+      ...entry,
+      id: crypto.randomUUID(),
+      fechaIso,
     };
-
-    setProductos((prev) => [nuevoProducto, ...prev]);
-    setNombre("");
-    setCantidadInicial("");
-
-    if (cantNum > 0) {
-      registrarMovimiento({
-        tipo: "ingreso",
-        productoNombre: nombreLimpio,
-        sucursalDestino: sucursalAlta,
-        cantidad: cantNum,
-        detalle: `Alta inicial en ${sucursalAlta}`,
-      });
-    }
+    setMovimientos((prev) => [nuevo, ...prev]);
   }
 
-  function handleEjecutarMovimiento(e: React.FormEvent) {
+  function handleAgregarArticulo(e: React.FormEvent) {
     e.preventDefault();
-    setMensajeMov(null);
-    setErrorMov(false);
+    const nombre = nombreNuevo.trim();
+    const cant = enteroNoNegativo(cantidadAlta);
 
-    if (!productoOperando) {
-      setMensajeMov("No se encontró el artículo seleccionado.");
-      setErrorMov(true);
+    if (!nombre || cant === null) {
+      setAviso("Ingresá el nombre del artículo y una cantidad entera >= 0.");
       return;
     }
 
-    const cant = Number(cantidadMov);
-    if (Number.isNaN(cant) || cant < 0) {
-      setMensajeMov("Ingresá una cantidad válida.");
-      setErrorMov(true);
+    const sucursalDestino: LocalId =
+      vistaLocal === "Ambas" ? sucursalAlta : vistaLocal;
+    const autor = obtenerResponsable();
+    const fechaIso = new Date().toISOString();
+
+    const existente = articulos.find(
+      (a) => a.nombre.toLowerCase() === nombre.toLowerCase()
+    );
+
+    if (existente) {
+      const anterior =
+        sucursalDestino === "Ciudad Vieja"
+          ? existente.stockCiudadVieja
+          : existente.stockCentro;
+      const siguiente = anterior + cant;
+
+      setArticulos((prev) =>
+        prev.map((a) => {
+          if (a.id !== existente.id) return a;
+          return sucursalDestino === "Ciudad Vieja"
+            ? {
+                ...a,
+                stockCiudadVieja: siguiente,
+                fechaActualizacionIso: fechaIso,
+              }
+            : { ...a, stockCentro: siguiente, fechaActualizacionIso: fechaIso };
+        })
+      );
+
+      registrarMovimientoConFecha({
+        tipo: "ingreso",
+        articuloId: existente.id,
+        articuloNombre: existente.nombre,
+        sucursal: sucursalDestino,
+        responsable: autor,
+        cantidad: cant,
+        detalle: `Carga en ${sucursalDestino}: +${cant} (${anterior} → ${siguiente})`,
+      }, fechaIso);
+      setAviso(
+        `Se sumaron +${cant} de "${existente.nombre}" en ${sucursalDestino}.`
+      );
+    } else {
+      const creado: Articulo = {
+        id: crypto.randomUUID(),
+        nombre,
+        stockCiudadVieja: sucursalDestino === "Ciudad Vieja" ? cant : 0,
+        stockCentro: sucursalDestino === "Centro" ? cant : 0,
+        stockMinimo: 3,
+        fechaActualizacionIso: fechaIso,
+      };
+
+      setArticulos((prev) => [creado, ...prev]);
+      registrarMovimientoConFecha({
+        tipo: "ingreso",
+        articuloId: creado.id,
+        articuloNombre: creado.nombre,
+        sucursal: sucursalDestino,
+        responsable: autor,
+        cantidad: cant,
+        detalle: `Alta inicial en ${sucursalDestino} (${cant} u.)`,
+      }, fechaIso);
+      setAviso(
+        `Se agregó "${creado.nombre}" con ${cant} unidad(es) en ${sucursalDestino}.`
+      );
+    }
+
+    setNombreNuevo("");
+    setCantidadAlta("0");
+  }
+
+  function abrirOperacion(
+    tipo: "ingreso" | "salida" | "transferencia",
+    articulo: Articulo
+  ) {
+    setOperacionActiva({ tipo, articulo });
+    setCantidadOperacion("1");
+    setLocalOperacion(vistaLocal === "Centro" ? "Centro" : "Ciudad Vieja");
+    setAviso("");
+  }
+
+  function abrirActualizacion(articulo: Articulo) {
+    const sucursal: LocalId =
+      vistaLocal === "Centro" ? "Centro" : "Ciudad Vieja";
+    setActualizacionActiva(articulo);
+    setLocalActualizacion(sucursal);
+    setCantidadActualizacion(
+      String(
+        sucursal === "Ciudad Vieja"
+          ? articulo.stockCiudadVieja
+          : articulo.stockCentro
+      )
+    );
+    setAviso("");
+  }
+
+  function confirmarActualizacion(e: React.FormEvent) {
+    e.preventDefault();
+    if (!actualizacionActiva) return;
+
+    const cantidad = enteroNoNegativo(cantidadActualizacion);
+    if (cantidad === null) {
+      setAviso("Ingresá una cantidad entera mayor o igual a 0.");
       return;
     }
 
-    if (tipoMov === "transferencia") {
-      if (cant <= 0) {
-        setMensajeMov("La transferencia debe ser mayor a 0 unidades.");
-        setErrorMov(true);
-        return;
-      }
-      if (sucursalOrigen === sucursalDestino) {
-        setMensajeMov("Elegí una sucursal de origen y otra de destino distintas.");
-        setErrorMov(true);
+    const campo =
+      localActualizacion === "Ciudad Vieja"
+        ? "stockCiudadVieja"
+        : "stockCentro";
+    const anterior = actualizacionActiva[campo];
+    const fechaIso = new Date().toISOString();
+
+    setArticulos((prev) =>
+      prev.map((art) =>
+        art.id === actualizacionActiva.id
+          ? {
+              ...art,
+              [campo]: cantidad,
+              fechaActualizacionIso: fechaIso,
+            }
+          : art
+      )
+    );
+    registrarMovimientoConFecha(
+      {
+        tipo: "actualizacion",
+        articuloId: actualizacionActiva.id,
+        articuloNombre: actualizacionActiva.nombre,
+        sucursal: localActualizacion,
+        responsable: obtenerResponsable(),
+        cantidad: Math.abs(cantidad - anterior),
+        detalle:
+          cantidad === anterior
+            ? `Stock confirmado en ${localActualizacion}: ${anterior} → ${cantidad}`
+            : `Stock actualizado en ${localActualizacion}: ${anterior} → ${cantidad}`,
+      },
+      fechaIso
+    );
+    setAviso(
+      `Stock de "${actualizacionActiva.nombre}" confirmado en ${localActualizacion}: ${anterior} → ${cantidad}.`
+    );
+    setActualizacionActiva(null);
+  }
+
+  function confirmarOperacion(e: React.FormEvent) {
+    e.preventDefault();
+    if (!operacionActiva) return;
+
+    const cant = enteroPositivo(cantidadOperacion);
+    if (cant === null) {
+      setAviso("Ingresá una cantidad entera mayor a 0.");
+      return;
+    }
+
+    const { tipo, articulo } = operacionActiva;
+    const autor = obtenerResponsable();
+
+    if (tipo === "ingreso") {
+      const fechaIso = new Date().toISOString();
+      const anterior =
+        localOperacion === "Ciudad Vieja"
+          ? articulo.stockCiudadVieja
+          : articulo.stockCentro;
+      const siguiente = anterior + cant;
+
+      setArticulos((prev) =>
+        prev.map((a) => {
+          if (a.id !== articulo.id) return a;
+          return localOperacion === "Ciudad Vieja"
+            ? {
+                ...a,
+                stockCiudadVieja: siguiente,
+                fechaActualizacionIso: fechaIso,
+              }
+            : { ...a, stockCentro: siguiente, fechaActualizacionIso: fechaIso };
+        })
+      );
+
+      registrarMovimientoConFecha({
+        tipo: "ingreso",
+        articuloId: articulo.id,
+        articuloNombre: articulo.nombre,
+        sucursal: localOperacion,
+        responsable: autor,
+        cantidad: cant,
+        detalle: `Ingreso +${cant} en ${localOperacion} (${anterior} → ${siguiente})`,
+      }, fechaIso);
+      setAviso(`Ingreso +${cant} en ${localOperacion} registrado por ${autor}.`);
+      setOperacionActiva(null);
+      return;
+    }
+
+    if (tipo === "salida") {
+      const fechaIso = new Date().toISOString();
+      const disponible =
+        localOperacion === "Ciudad Vieja"
+          ? articulo.stockCiudadVieja
+          : articulo.stockCentro;
+
+      if (cant > disponible) {
+        setAviso(
+          `Stock insuficiente en ${localOperacion} (disponible: ${disponible}).`
+        );
         return;
       }
 
+      const siguiente = disponible - cant;
+      setArticulos((prev) =>
+        prev.map((a) => {
+          if (a.id !== articulo.id) return a;
+          return localOperacion === "Ciudad Vieja"
+            ? {
+                ...a,
+                stockCiudadVieja: siguiente,
+                fechaActualizacionIso: fechaIso,
+              }
+            : { ...a, stockCentro: siguiente, fechaActualizacionIso: fechaIso };
+        })
+      );
+
+      registrarMovimientoConFecha({
+        tipo: "salida",
+        articuloId: articulo.id,
+        articuloNombre: articulo.nombre,
+        sucursal: localOperacion,
+        responsable: autor,
+        cantidad: cant,
+        detalle: `Salida -${cant} en ${localOperacion} (${disponible} → ${siguiente})`,
+      }, fechaIso);
+      setAviso(`Salida -${cant} en ${localOperacion} registrada por ${autor}.`);
+      setOperacionActiva(null);
+      return;
+    }
+
+    if (tipo === "transferencia") {
+      const fechaIso = new Date().toISOString();
+      const origen: LocalId = localOperacion;
+      const destino: LocalId =
+        origen === "Ciudad Vieja" ? "Centro" : "Ciudad Vieja";
       const disponibleOrigen =
-        sucursalOrigen === "Ciudad Vieja"
-          ? productoOperando.stockCiudadVieja
-          : productoOperando.stockCentro;
+        origen === "Ciudad Vieja"
+          ? articulo.stockCiudadVieja
+          : articulo.stockCentro;
 
       if (cant > disponibleOrigen) {
-        setMensajeMov(
-          `No hay suficiente stock en ${sucursalOrigen} (disponible: ${disponibleOrigen}).`
+        setAviso(
+          `No hay stock suficiente en ${origen} para transferir ${cant} (disponible: ${disponibleOrigen}).`
         );
-        setErrorMov(true);
         return;
       }
 
-      setProductos((prev) =>
-        prev.map((item) => {
-          if (item.id !== productoOperando.id) return item;
-          const cv =
-            sucursalOrigen === "Ciudad Vieja"
-              ? item.stockCiudadVieja - cant
-              : sucursalDestino === "Ciudad Vieja"
-                ? item.stockCiudadVieja + cant
-                : item.stockCiudadVieja;
-          const ce =
-            sucursalOrigen === "Centro"
-              ? item.stockCentro - cant
-              : sucursalDestino === "Centro"
-                ? item.stockCentro + cant
-                : item.stockCentro;
-          return { ...item, stockCiudadVieja: cv, stockCentro: ce };
+      setArticulos((prev) =>
+        prev.map((a) => {
+          if (a.id !== articulo.id) return a;
+          if (origen === "Ciudad Vieja") {
+            return {
+              ...a,
+              stockCiudadVieja: a.stockCiudadVieja - cant,
+              stockCentro: a.stockCentro + cant,
+              fechaActualizacionIso: fechaIso,
+            };
+          }
+          return {
+            ...a,
+            stockCentro: a.stockCentro - cant,
+            stockCiudadVieja: a.stockCiudadVieja + cant,
+            fechaActualizacionIso: fechaIso,
+          };
         })
       );
 
-      registrarMovimiento({
+      registrarMovimientoConFecha({
         tipo: "transferencia",
-        productoNombre: productoOperando.nombre,
-        sucursalOrigen,
-        sucursalDestino,
+        articuloId: articulo.id,
+        articuloNombre: articulo.nombre,
+        sucursal: `${origen} → ${destino}`,
+        responsable: autor,
         cantidad: cant,
-        detalle: `${cant} u. de ${sucursalOrigen} a ${sucursalDestino}`,
-      });
-      setCantidadMov("");
-      setMensajeMov(`Transferencia registrada: ${cant} u. de ${sucursalOrigen} a ${sucursalDestino}.`);
-      return;
-    }
-
-    if (tipoMov === "actualizacion") {
-      const nuevoConteo = Math.floor(cant);
-      const stockAnterior =
-        sucursalMov === "Ciudad Vieja"
-          ? productoOperando.stockCiudadVieja
-          : productoOperando.stockCentro;
-
-      setProductos((prev) =>
-        prev.map((item) => {
-          if (item.id !== productoOperando.id) return item;
-          return sucursalMov === "Ciudad Vieja"
-            ? { ...item, stockCiudadVieja: nuevoConteo }
-            : { ...item, stockCentro: nuevoConteo };
-        })
+        detalle: `Transferencia de ${cant}: ${origen} → ${destino}`,
+      }, fechaIso);
+      setAviso(
+        `Transferencia de ${cant} (${origen} → ${destino}) registrada por ${autor}.`
       );
-
-      registrarMovimiento({
-        tipo: "actualizacion",
-        productoNombre: productoOperando.nombre,
-        sucursalDestino: sucursalMov,
-        cantidad: nuevoConteo,
-        detalle: `Conteo en ${sucursalMov}: pasó de ${stockAnterior} a ${nuevoConteo} u.`,
-      });
-      setCantidadMov("");
-      setMensajeMov(`Conteo actualizado en ${sucursalMov}: ${nuevoConteo} u.`);
-      return;
+      setOperacionActiva(null);
     }
+  }
 
-    if (cant <= 0) {
-      setMensajeMov("Ingresá una cantidad mayor a 0.");
-      setErrorMov(true);
-      return;
+  function handleEliminarArticulo(articulo: Articulo) {
+    const ok = window.confirm(
+      `¿Seguro que querés eliminar "${articulo.nombre}"? (Ciudad Vieja: ${articulo.stockCiudadVieja} | Centro: ${articulo.stockCentro})`
+    );
+    if (!ok) return;
+
+    const autor = obtenerResponsable();
+    setArticulos((prev) => prev.filter((a) => a.id !== articulo.id));
+    registrarMovimiento({
+      tipo: "baja",
+      articuloId: articulo.id,
+      articuloNombre: articulo.nombre,
+      sucursal: vistaLocal,
+      responsable: autor,
+      cantidad: articulo.stockCiudadVieja + articulo.stockCentro,
+      detalle: `Eliminado (tenía ${articulo.stockCiudadVieja} en Ciudad Vieja y ${articulo.stockCentro} en Centro)`,
+    });
+    if (operacionActiva?.articulo.id === articulo.id) {
+      setOperacionActiva(null);
     }
+    setAviso(`Se eliminó "${articulo.nombre}" y quedó registrado en el historial.`);
+  }
 
-    const paso = Math.floor(cant);
-    const stockActual =
-      sucursalMov === "Ciudad Vieja"
-        ? productoOperando.stockCiudadVieja
-        : productoOperando.stockCentro;
+  const articulosFiltrados = useMemo(() => {
+    const q = busqueda.trim().toLowerCase();
+    if (!q) return articulos;
+    return articulos.filter((a) => a.nombre.toLowerCase().includes(q));
+  }, [articulos, busqueda]);
 
-    if (tipoMov === "salida" && paso > stockActual) {
-      setMensajeMov(
-        `Solo hay ${stockActual} u. en ${sucursalMov}. No se puede descontar más de lo disponible.`
-      );
-      setErrorMov(true);
-      return;
-    }
-
-    const delta = tipoMov === "ingreso" ? paso : -paso;
-
-    setProductos((prev) =>
-      prev.map((item) => {
-        if (item.id !== productoOperando.id) return item;
-        if (sucursalMov === "Ciudad Vieja") {
-          return { ...item, stockCiudadVieja: Math.max(0, item.stockCiudadVieja + delta) };
+  const movimientosFiltrados = useMemo(() => {
+    const q = busqueda.trim().toLowerCase();
+    return [...movimientos]
+      .filter((m) => {
+        if (filtroTipo !== "todos" && m.tipo !== filtroTipo) return false;
+        if (vistaLocal !== "Ambas") {
+          if (!m.sucursal.includes(vistaLocal) && m.sucursal !== "Ambas") {
+            return false;
+          }
         }
-        return { ...item, stockCentro: Math.max(0, item.stockCentro + delta) };
+        if (q) {
+          const coincide =
+            m.articuloNombre.toLowerCase().includes(q) ||
+            m.responsable.toLowerCase().includes(q) ||
+            m.detalle.toLowerCase().includes(q);
+          if (!coincide) return false;
+        }
+        return true;
       })
+      .sort(
+        (a, b) => new Date(b.fechaIso).getTime() - new Date(a.fechaIso).getTime()
+      );
+  }, [movimientos, filtroTipo, vistaLocal, busqueda]);
+
+  const resumenUnidades = useMemo(() => {
+    return articulos.reduce(
+      (acc, a) => ({
+        cv: acc.cv + a.stockCiudadVieja,
+        centro: acc.centro + a.stockCentro,
+      }),
+      { cv: 0, centro: 0 }
     );
-
-    registrarMovimiento({
-      tipo: tipoMov,
-      productoNombre: productoOperando.nombre,
-      sucursalDestino: sucursalMov,
-      cantidad: paso,
-      detalle:
-        tipoMov === "ingreso"
-          ? `+${paso} u. ingresadas en ${sucursalMov}`
-          : `-${paso} u. retiradas de ${sucursalMov}`,
-    });
-
-    setCantidadMov("");
-    setMensajeMov(
-      tipoMov === "ingreso"
-        ? `Ingreso registrado: +${paso} u. en ${sucursalMov}.`
-        : `Salida registrada: -${paso} u. en ${sucursalMov}.`
-    );
-  }
-
-  function ajustarRapidoSucursal(id: number, sucursal: Sucursal, delta: number) {
-    const prod = productos.find((p) => p.id === id);
-    if (!prod) return;
-    const actual = sucursal === "Ciudad Vieja" ? prod.stockCiudadVieja : prod.stockCentro;
-    const siguiente = Math.max(0, actual + delta);
-    if (siguiente === actual) return;
-
-    setProductos((prev) =>
-      prev.map((item) => {
-        if (item.id !== id) return item;
-        return sucursal === "Ciudad Vieja"
-          ? { ...item, stockCiudadVieja: siguiente }
-          : { ...item, stockCentro: siguiente };
-      })
-    );
-
-    registrarMovimiento({
-      tipo: delta > 0 ? "ingreso" : "salida",
-      productoNombre: prod.nombre,
-      sucursalDestino: sucursal,
-      cantidad: Math.abs(delta),
-      detalle: `${delta > 0 ? "+1" : "-1"} rápido en ${sucursal}`,
-    });
-  }
-
-  function eliminarProducto(id: number) {
-    if (editandoId === id) setEditandoId(null);
-    if (productoOperarId === id) setProductoOperarId(null);
-    setProductos((prev) => prev.filter((item) => item.id !== id));
-  }
-
-  function empezarEdicion(item: Producto) {
-    setEditandoId(item.id);
-    setEditNombre(item.nombre);
-    setEditCategoria(item.categoria);
-    setEditCiudadVieja(String(item.stockCiudadVieja));
-    setEditCentro(String(item.stockCentro));
-    setEditMinimo(String(item.stockMinimo));
-  }
-
-  function guardarEdicion(id: number) {
-    const nombreLimpio = editNombre.trim();
-    if (!nombreLimpio) return;
-
-    const cvNum = Math.max(0, Math.floor(Number(editCiudadVieja) || 0));
-    const ceNum = Math.max(0, Math.floor(Number(editCentro) || 0));
-    const minNum = Math.max(0, Math.floor(Number(editMinimo) || 0));
-
-    setProductos((prev) =>
-      prev.map((item) => {
-        if (item.id !== id) return item;
-        return {
-          ...item,
-          nombre: nombreLimpio,
-          categoria: editCategoria.trim() || "General",
-          stockCiudadVieja: cvNum,
-          stockCentro: ceNum,
-          stockMinimo: minNum,
-        };
-      })
-    );
-    setEditandoId(null);
-  }
+  }, [articulos]);
 
   function exportarCsv() {
-    if (productos.length === 0) return;
-
-    const escapar = (valor: string | number) =>
-      `"${String(valor).replaceAll('"', '""')}"`;
-
-    const encabezados = [
-      "Producto",
-      "Categoría",
-      "Ciudad Vieja",
-      "Centro",
-      "Total",
-      "Stock mínimo",
+    const columnas = [
+      "Día y hora",
+      "Tipo",
+      "Artículo",
+      "Sucursal",
+      "Quien hizo el cambio",
+      "Cantidad",
+      "Detalle",
     ];
-    const filas = productos.map((item) =>
+    const filas = movimientosFiltrados.map((m) =>
       [
-        escapar(item.nombre),
-        escapar(item.categoria),
-        escapar(item.stockCiudadVieja),
-        escapar(item.stockCentro),
-        escapar(item.stockCiudadVieja + item.stockCentro),
-        escapar(item.stockMinimo),
-      ].join(",")
+        formatearFechaHoraUY(m.fechaIso),
+        m.tipo,
+        m.articuloNombre,
+        m.sucursal,
+        m.responsable,
+        m.cantidad,
+        m.detalle,
+      ]
+        .map(escaparCsv)
+        .join(";")
     );
-
-    const contenidoCsv = "\uFEFF" + [encabezados.join(","), ...filas].join("\n");
-    const blob = new Blob([contenidoCsv], { type: "text/csv;charset=utf-8;" });
+    const contenido = [columnas.map(escaparCsv).join(";"), ...filas].join(
+      "\r\n"
+    );
+    const blob = new Blob([contenido], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
-    const enlace = document.createElement("a");
-    enlace.href = url;
-    enlace.download = "inventario-sucursales.csv";
-    enlace.click();
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `inventario-${vistaLocal.toLowerCase().replace(/\s+/g, "-")}.csv`;
+    a.click();
     URL.revokeObjectURL(url);
   }
 
-  function vaciarTodo() {
-    if (productos.length === 0 && movimientos.length === 0) return;
-    const confirmar = window.confirm(
-      "¿Seguro que querés borrar todos los productos y movimientos guardados?"
-    );
-    if (!confirmar) return;
-    setEditandoId(null);
-    setProductoOperarId(null);
-    setProductos([]);
-    setMovimientos([]);
-    setMensajeMov(null);
-    setErrorMov(false);
-  }
-
-  const sucursalAjusteRapido: Sucursal =
-    vistaSucursal === "Centro" ? "Centro" : "Ciudad Vieja";
-
-  function renderIndicadorEstado(stockEnVista: number, stockMinimo: number) {
-    if (stockEnVista <= 0) {
-      return (
-        <span
-          style={{
-            backgroundColor: "var(--estado-agotado-bg)",
-            color: "var(--estado-agotado-tx)",
-          }}
-          className="inline-block rounded-full px-2.5 py-0.5 text-xs font-medium tabular-nums"
-        >
-          Agotado (0 u.)
-        </span>
-      );
-    }
-    if (stockEnVista <= stockMinimo) {
-      return (
-        <span
-          style={{
-            backgroundColor: "var(--estado-bajo-bg)",
-            color: "var(--estado-bajo-tx)",
-          }}
-          className="inline-block rounded-full px-2.5 py-0.5 text-xs font-medium tabular-nums"
-        >
-          Stock bajo ({stockEnVista} / mín. {stockMinimo})
-        </span>
-      );
-    }
-    return (
-      <span
-        style={{
-          backgroundColor: "var(--estado-ok-bg)",
-          color: "var(--estado-ok-tx)",
-        }}
-        className="inline-block rounded-full px-2.5 py-0.5 text-xs font-medium tabular-nums"
-      >
-        Disponible ({stockEnVista} u.)
-      </span>
-    );
-  }
-
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-[var(--color-marfil)] text-[var(--color-carbon)]">
-      {/* Menú lateral: Bordó principal (#702D3D) */}
-      <aside className="w-full md:w-64 shrink-0 bg-[var(--color-bordo)] text-[var(--color-blanco)] p-5 md:p-6 flex flex-col justify-between gap-6">
-        <div className="space-y-6">
-          <div className="border-b border-[var(--color-bordo-sec)] pb-4 flex items-center gap-3">
-            <span
-              aria-hidden="true"
-              className="h-8 w-8 rounded-lg bg-[var(--color-bordo-sec)] border border-[var(--color-beige)]/40 flex items-center justify-center text-xs font-semibold tracking-tight text-[var(--color-blanco)]"
-            >
-              IN
-            </span>
+    <div className="min-h-screen bg-[#F7F4F1] text-neutral-900">
+      <main className="mx-auto max-w-6xl space-y-5 p-6">
+        {/* Encabezado limpio estilo foto 1 */}
+        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-300 pb-4">
+          <div className="flex items-center gap-3">
+            <Image
+              src="/count-jirafa.png"
+              alt="Count"
+              width={56}
+              height={56}
+              unoptimized
+              className="h-14 w-14 object-contain mix-blend-multiply"
+            />
             <div>
-              <p className="text-[11px] font-medium uppercase tracking-wider text-[var(--color-rosa)]">
-                Inventario
-              </p>
-              <p className="text-base font-semibold leading-tight text-[var(--color-blanco)]">
-                Sucursales
+              <h1 className="text-3xl font-black tracking-tight text-[#632D3B] -rotate-1">
+                Count
+              </h1>
+              <p className="text-sm text-neutral-600">
+                Control de inventario y stock
               </p>
             </div>
           </div>
 
-          <nav aria-label="Navegación de sucursales" className="space-y-1.5">
-            <p className="px-2.5 text-[11px] font-medium uppercase tracking-wider text-[var(--color-rosa)]">
-              Vista de stock
-            </p>
-            {(["Ambas", "Ciudad Vieja", "Centro"] as VistaSucursal[]).map((opcion) => {
-              const activa = vistaSucursal === opcion;
-              return (
-                <button
-                  key={opcion}
-                  type="button"
-                  onClick={() => setVistaSucursal(opcion)}
-                  className={`w-full flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition cursor-pointer ${
-                    activa
-                      ? "bg-[var(--color-bordo-sec)] text-[var(--color-blanco)]"
-                      : "text-[var(--color-blanco)]/90 hover:bg-[var(--color-bordo-sec)]/60"
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <span
-                      aria-hidden="true"
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        activa ? "bg-[var(--color-beige)]" : "bg-[var(--color-rosa)]/70"
-                      }`}
-                    />
-                    {opcion}
-                  </span>
-                  {activa && (
-                    <span className="text-[11px] font-medium text-[var(--color-rosa)]">
-                      Activa
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-        </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex rounded-lg border border-neutral-300 bg-white p-1 text-xs font-medium">
+              {(["Ambas", "Ciudad Vieja", "Centro"] as VistaLocal[]).map(
+                (v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setVistaLocal(v)}
+                    className={`rounded-md px-3 py-1.5 transition ${
+                      vistaLocal === v
+                        ? "bg-neutral-900 text-white"
+                        : "text-neutral-700 hover:bg-neutral-100"
+                    }`}
+                  >
+                    {v}
+                  </button>
+                )
+              )}
+            </div>
 
-        <div className="border-t border-[var(--color-bordo-sec)] pt-4 text-xs text-[var(--color-rosa)] space-y-1">
-          <p className="font-medium text-[var(--color-blanco)]">Ciudad Vieja y Centro</p>
-          <p className="tabular-nums">{movimientos.length} movimiento(s) registrados</p>
-        </div>
-      </aside>
-
-      {/* Área principal */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Barra superior: Marfil cálido (#F7F3F1) con título en Bordó principal (#702D3D) */}
-        <header className="bg-[var(--color-marfil)] border-b border-[var(--color-beige)] px-5 py-4 md:px-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <p className="text-xs font-medium text-[var(--color-bordo-sec)]">
-              Sucursal activa: {vistaSucursal}
-            </p>
-            <h1 className="text-xl md:text-2xl font-semibold tracking-tight text-[var(--color-bordo)]">
-              Control de Stock e Inventario
-            </h1>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={exportarCsv}
-              disabled={productos.length === 0}
-              className="btn-primario px-3.5 py-2 text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-            >
-              Exportar CSV
-            </button>
-            <button
-              type="button"
-              onClick={vaciarTodo}
-              disabled={productos.length === 0 && movimientos.length === 0}
-              className="btn-secundario px-3.5 py-2 text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-            >
-              Vaciar todo
-            </button>
+            <label className="flex items-center gap-2 text-sm">
+              <span className="font-medium text-neutral-700">Quien opera:</span>
+              <input
+                type="text"
+                value={responsable}
+                onChange={(e) => setResponsable(e.target.value)}
+                placeholder="Tu nombre"
+                className="w-40 rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-sm shadow-2xs focus:border-neutral-900 focus:outline-none"
+              />
+            </label>
           </div>
         </header>
 
-        <main className="max-w-6xl w-full mx-auto p-5 md:p-8 space-y-6">
-          {/* Tarjetas superiores: Blanco (#FFFFFF) con borde Beige tostado (#D5B9A7) */}
-          <section className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <article className="panel-card p-4 md:p-5">
-              <p className="text-xs font-medium text-[var(--color-bordo-sec)]">
-                Productos registrados
-              </p>
-              <p className="mt-1.5 text-2xl md:text-3xl font-semibold text-[var(--color-carbon)] tabular-nums">
-                {totalProductos}
-              </p>
-              <p className="mt-1 text-xs text-[var(--color-carbon)]/70">
-                Catálogo compartido entre locales
-              </p>
-            </article>
+        {/* Mini resumen en una fila limpia */}
+        <section className="grid gap-3 sm:grid-cols-3">
+          <div className="rounded-lg border border-neutral-300 bg-white px-4 py-3">
+            <p className="text-xs text-neutral-500">Artículos en catálogo</p>
+            <p className="mt-0.5 text-xl font-bold">{articulos.length}</p>
+          </div>
+          <div className="rounded-lg border border-neutral-300 bg-white px-4 py-3">
+            <p className="text-xs text-neutral-500">Stock Ciudad Vieja</p>
+            <p className="mt-0.5 text-xl font-bold">{resumenUnidades.cv} u.</p>
+          </div>
+          <div className="rounded-lg border border-neutral-300 bg-white px-4 py-3">
+            <p className="text-xs text-neutral-500">Stock Centro</p>
+            <p className="mt-0.5 text-xl font-bold">
+              {resumenUnidades.centro} u.
+            </p>
+          </div>
+        </section>
 
-            <article className="panel-card p-4 md:p-5">
-              <p className="text-xs font-medium text-[var(--color-bordo-sec)]">
-                Unidades ({vistaSucursal})
-              </p>
-              <p className="mt-1.5 text-2xl md:text-3xl font-semibold text-[var(--color-carbon)] tabular-nums">
-                {totalUnidades}
-              </p>
-              <p className="mt-1 text-xs text-[var(--color-carbon)]/70 tabular-nums">
-                {movimientos.length} movimiento(s) en registro
-              </p>
-            </article>
+        {aviso && (
+          <div
+            role="status"
+            className="rounded-lg border border-neutral-300 bg-white px-4 py-2.5 text-sm text-neutral-800"
+          >
+            {aviso}
+          </div>
+        )}
 
-            <article className="panel-card p-4 md:p-5">
-              <p className="text-xs font-medium text-[var(--color-bordo-sec)]">
-                Stock bajo ({vistaSucursal})
-              </p>
-              <div className="mt-1.5 flex items-center gap-2.5">
-                <p className="text-2xl md:text-3xl font-semibold text-[var(--color-carbon)] tabular-nums">
-                  {cantidadStockBajo}
-                </p>
-                <span
-                  style={{
-                    backgroundColor:
-                      cantidadStockBajo > 0 ? "var(--estado-bajo-bg)" : "var(--estado-ok-bg)",
-                    color:
-                      cantidadStockBajo > 0 ? "var(--estado-bajo-tx)" : "var(--estado-ok-tx)",
-                  }}
-                  className="rounded-full px-2 py-0.5 text-xs font-medium"
-                >
-                  {cantidadStockBajo > 0 ? "Atención" : "Normal"}
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-[var(--color-carbon)]/70">
-                Igual o por debajo del mínimo
-              </p>
-            </article>
-          </section>
+        {/* Agregar artículo (de a una sucursal por vez, no de a dos) */}
+        <section className="rounded-lg border border-neutral-300 bg-white p-5">
+          <h2 className="mb-3 text-base font-bold">Agregar artículo</h2>
+          <form
+            onSubmit={handleAgregarArticulo}
+            className="grid items-end gap-3 sm:grid-cols-12"
+          >
+            <div className="sm:col-span-5">
+              <label className="mb-1 block text-xs font-medium text-neutral-700">
+                Nombre
+              </label>
+              <input
+                type="text"
+                placeholder="Nombre del artículo"
+                value={nombreNuevo}
+                onChange={(e) => setNombreNuevo(e.target.value)}
+                className="w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm focus:border-neutral-900 focus:outline-none"
+              />
+            </div>
 
-          <section className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-            {/* Formulario para agregar nuevo producto */}
-            <form onSubmit={handleAgregarProducto} className="panel-card p-5 space-y-4">
-              <div className="border-b border-[var(--color-beige)] pb-3">
-                <h2 className="text-base font-semibold text-[var(--color-bordo)]">
-                  Nuevo producto
-                </h2>
-                <p className="text-xs text-[var(--color-carbon)]/70 mt-0.5">
-                  Alta de artículo con stock inicial por sucursal.
-                </p>
-              </div>
+            <div className="sm:col-span-3">
+              <label className="mb-1 block text-xs font-medium text-neutral-700">
+                Sucursal
+              </label>
+              <select
+                disabled={vistaLocal !== "Ambas"}
+                value={vistaLocal === "Ambas" ? sucursalAlta : vistaLocal}
+                onChange={(e) => setSucursalAlta(e.target.value as LocalId)}
+                className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm disabled:bg-neutral-100 focus:border-neutral-900 focus:outline-none"
+              >
+                <option value="Ciudad Vieja">Ciudad Vieja</option>
+                <option value="Centro">Centro</option>
+              </select>
+            </div>
 
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-carbon)]" htmlFor="nombre">
-                  Nombre del producto
-                </label>
-                <input
-                  id="nombre"
-                  type="text"
-                  value={nombre}
-                  onChange={(e) => setNombre(e.target.value)}
-                  placeholder="Ej. Brownie clásico"
-                  className="campo-entrada w-full px-3 py-2 text-sm"
-                />
-              </div>
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-medium text-neutral-700">
+                Cantidad
+              </label>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={cantidadAlta}
+                onChange={(e) => setCantidadAlta(e.target.value)}
+                className="w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm focus:border-neutral-900 focus:outline-none"
+              />
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label
-                    className="block text-xs font-medium text-[var(--color-carbon)]"
-                    htmlFor="categoria"
-                  >
-                    Categoría
-                  </label>
-                  <input
-                    id="categoria"
-                    type="text"
-                    value={categoria}
-                    onChange={(e) => setCategoria(e.target.value)}
-                    placeholder="Ej. Pastelería"
-                    className="campo-entrada w-full px-3 py-2 text-sm"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label
-                    className="block text-xs font-medium text-[var(--color-carbon)]"
-                    htmlFor="suc-alta"
-                  >
-                    Cargar stock en
-                  </label>
-                  <select
-                    id="suc-alta"
-                    value={sucursalAlta}
-                    onChange={(e) => setSucursalAlta(e.target.value as Sucursal)}
-                    className="campo-entrada w-full px-3 py-2 text-sm"
-                  >
-                    <option value="Ciudad Vieja">Ciudad Vieja</option>
-                    <option value="Centro">Centro</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label
-                    className="block text-xs font-medium text-[var(--color-carbon)]"
-                    htmlFor="cantidad-alta"
-                  >
-                    Cantidad inicial
-                  </label>
-                  <input
-                    id="cantidad-alta"
-                    type="number"
-                    min="0"
-                    value={cantidadInicial}
-                    onChange={(e) => setCantidadInicial(e.target.value)}
-                    placeholder="0"
-                    className="campo-entrada w-full px-3 py-2 text-sm tabular-nums"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label
-                    className="block text-xs font-medium text-[var(--color-carbon)]"
-                    htmlFor="minimo"
-                  >
-                    Stock mínimo
-                  </label>
-                  <input
-                    id="minimo"
-                    type="number"
-                    min="0"
-                    value={stockMinimo}
-                    onChange={(e) => setStockMinimo(e.target.value)}
-                    placeholder="5"
-                    className="campo-entrada w-full px-3 py-2 text-sm tabular-nums"
-                  />
-                </div>
-              </div>
-
+            <div className="sm:col-span-2">
               <button
                 type="submit"
-                className="btn-primario w-full px-4 py-2 text-sm font-medium cursor-pointer"
+                className="w-full rounded-lg bg-neutral-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-neutral-800"
               >
-                Agregar al catálogo
+                Agregar
               </button>
-            </form>
+            </div>
+          </form>
+        </section>
 
-            {/* Panel de stock por sucursal */}
-            <div className="panel-card lg:col-span-2 p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-[var(--color-beige)] pb-3">
-                <div>
-                  <h2 className="text-base font-semibold text-[var(--color-bordo)]">
-                    Stock por sucursal
-                  </h2>
-                  <p className="text-xs text-[var(--color-carbon)]/70">
-                    Usá <strong>Operar</strong> en cada artículo para ingresos, salidas, transferencias o conteo.
-                  </p>
-                </div>
+        {/* Listado de artículos con los 4 botones en la misma línea */}
+        <section className="space-y-3 rounded-lg border border-neutral-300 bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-bold">
+              Artículos ({articulosFiltrados.length}) — Vista: {vistaLocal}
+            </h2>
+            <input
+              type="text"
+              placeholder="Buscar artículo..."
+              value={busqueda}
+              onChange={(e) => setBusqueda(e.target.value)}
+              className="w-60 rounded-lg border border-neutral-300 px-3 py-1.5 text-sm focus:border-neutral-900 focus:outline-none"
+            />
+          </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={busqueda}
-                    onChange={(e) => setBusqueda(e.target.value)}
-                    placeholder="Buscar producto..."
-                    className="campo-entrada px-3 py-1.5 text-xs sm:text-sm"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setSoloStockBajo((prev) => !prev)}
-                    className={`rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
-                      soloStockBajo
-                        ? "bg-[var(--color-bordo-sec)] text-[var(--color-blanco)]"
-                        : "btn-secundario"
-                    }`}
-                  >
-                    {soloStockBajo ? "Stock bajo activo" : "Filtrar bajo"}
-                  </button>
-                  {(busqueda || soloStockBajo) && (
+          <div className="divide-y divide-neutral-200 rounded-lg border border-neutral-200">
+            {articulosFiltrados.map((art) => {
+              const mostrarCV =
+                vistaLocal === "Ambas" || vistaLocal === "Ciudad Vieja";
+              const mostrarCentro =
+                vistaLocal === "Ambas" || vistaLocal === "Centro";
+              const fechaActualizacion = art.fechaActualizacionIso
+                ? formatearFechaHoraUY(art.fechaActualizacionIso)
+                : "Sin registro";
+
+              return (
+                <div
+                  key={art.id}
+                  className="flex flex-col justify-between gap-3 px-4 py-3 md:flex-row md:items-center"
+                >
+                  <div className="flex flex-wrap items-center gap-3 text-sm">
+                    <div className="flex flex-col">
+                      <span className="font-semibold text-neutral-900">
+                        {art.nombre}
+                      </span>
+                      <span className="text-[10px] text-neutral-500">
+                        Actualizado: {fechaActualizacion}
+                      </span>
+                    </div>
+
+                    {mostrarCV && (
+                      <span
+                        className={`rounded-md border px-2.5 py-0.5 text-xs ${
+                          art.stockCiudadVieja <= art.stockMinimo
+                            ? "border-amber-400 bg-amber-50 text-amber-900"
+                            : "border-neutral-200 bg-neutral-50 text-neutral-700"
+                        }`}
+                      >
+                        Ciudad Vieja: <strong>{art.stockCiudadVieja}</strong>
+                      </span>
+                    )}
+
+                    {mostrarCentro && (
+                      <span
+                        className={`rounded-md border px-2.5 py-0.5 text-xs ${
+                          art.stockCentro <= art.stockMinimo
+                            ? "border-amber-400 bg-amber-50 text-amber-900"
+                            : "border-neutral-200 bg-neutral-50 text-neutral-700"
+                        }`}
+                      >
+                        Centro: <strong>{art.stockCentro}</strong>
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Acciones en una sola línea */}
+                  <div className="flex shrink-0 flex-nowrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        setBusqueda("");
-                        setSoloStockBajo(false);
-                      }}
-                      className="rounded-lg border border-[var(--color-beige)] bg-[var(--color-marfil)] px-2.5 py-1.5 text-xs font-medium text-[var(--color-carbon)] hover:bg-[var(--color-rosa)] cursor-pointer"
+                      onClick={() => abrirActualizacion(art)}
+                      className="rounded-md border border-neutral-300 bg-white px-2.5 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-100"
                     >
-                      Limpiar
+                      Actualizar
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => abrirOperacion("ingreso", art)}
+                      className="rounded-md border border-neutral-300 bg-white px-2.5 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-100"
+                    >
+                      Ingreso
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => abrirOperacion("salida", art)}
+                      className="rounded-md border border-neutral-300 bg-white px-2.5 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-100"
+                    >
+                      Salida
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => abrirOperacion("transferencia", art)}
+                      className="rounded-md border border-neutral-300 bg-white px-2.5 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-100"
+                    >
+                      Transferir
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleEliminarArticulo(art)}
+                      aria-label="Eliminar"
+                      title="Eliminar"
+                      className="flex h-7 w-7 items-center justify-center rounded-md border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                    >
+                      <svg
+                        role="img"
+                        aria-label="Eliminar"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className="h-4 w-4"
+                      >
+                        <title>Eliminar</title>
+                        <path d="M3 6h18" />
+                        <path d="M8 6V4h8v2" />
+                        <path d="m19 6-1 14H6L5 6" />
+                        <path d="M10 11v5M14 11v5" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              );
+            })}
 
-              {productos.length === 0 ? (
-                <div className="rounded-lg bg-[var(--color-rosa)]/45 border border-[var(--color-beige)] px-4 py-8 text-center">
-                  <p className="text-sm font-medium text-[var(--color-carbon)]">
-                    Todavía no hay productos cargados.
-                  </p>
-                  <p className="text-xs text-[var(--color-carbon)]/75 mt-1">
-                    Usá el formulario para agregar el primer artículo al inventario.
-                  </p>
-                </div>
-              ) : productosFiltrados.length === 0 ? (
-                <div className="rounded-lg bg-[var(--color-rosa)]/45 border border-[var(--color-beige)] px-4 py-8 text-center">
-                  <p className="text-sm font-medium text-[var(--color-carbon)]">
-                    No hay productos que coincidan con el filtro actual.
-                  </p>
-                </div>
-              ) : (
-                <div className="overflow-x-auto rounded-lg border border-[var(--color-beige)]">
-                  <table className="w-full text-left border-collapse text-sm">
-                    <thead>
-                      <tr className="bg-[var(--color-bordo)] text-[var(--color-blanco)]">
-                        <th className="py-2.5 px-3 font-medium">Producto</th>
-                        <th className="py-2.5 px-2.5 font-medium">Ciudad Vieja</th>
-                        <th className="py-2.5 px-2.5 font-medium">Centro</th>
-                        <th className="py-2.5 px-2.5 font-medium">Estado ({vistaSucursal})</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Acciones</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {productosFiltrados.map((item) => {
-                        const stockEnVista = obtenerStockEnVista(item);
-                        const estaEditando = editandoId === item.id;
+            {articulosFiltrados.length === 0 && (
+              <p className="p-4 text-sm text-neutral-500">
+                No hay artículos para mostrar.
+              </p>
+            )}
+          </div>
+        </section>
 
-                        if (estaEditando) {
-                          return (
-                            <tr
-                              key={item.id}
-                              className="border-b border-[var(--color-beige)] bg-[var(--color-rosa)]/45"
-                            >
-                              <td className="py-2.5 px-2.5 space-y-1">
-                                <input
-                                  type="text"
-                                  value={editNombre}
-                                  onChange={(e) => setEditNombre(e.target.value)}
-                                  className="campo-entrada w-full px-2 py-1 text-xs"
-                                />
-                                <input
-                                  type="text"
-                                  value={editCategoria}
-                                  onChange={(e) => setEditCategoria(e.target.value)}
-                                  className="campo-entrada w-full px-2 py-1 text-xs"
-                                />
-                              </td>
-                              <td className="py-2.5 px-2.5">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={editCiudadVieja}
-                                  onChange={(e) => setEditCiudadVieja(e.target.value)}
-                                  className="campo-entrada w-16 px-2 py-1 text-xs tabular-nums"
-                                />
-                              </td>
-                              <td className="py-2.5 px-2.5">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={editCentro}
-                                  onChange={(e) => setEditCentro(e.target.value)}
-                                  className="campo-entrada w-16 px-2 py-1 text-xs tabular-nums"
-                                />
-                              </td>
-                              <td className="py-2.5 px-2.5">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={editMinimo}
-                                  onChange={(e) => setEditMinimo(e.target.value)}
-                                  title="Stock mínimo"
-                                  className="campo-entrada w-16 px-2 py-1 text-xs tabular-nums"
-                                />
-                              </td>
-                              <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => guardarEdicion(item.id)}
-                                  className="btn-primario px-2.5 py-1 text-xs font-medium cursor-pointer"
-                                >
-                                  Guardar
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setEditandoId(null)}
-                                  className="btn-secundario px-2.5 py-1 text-xs font-medium cursor-pointer"
-                                >
-                                  Cancelar
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        }
-
-                        return (
-                          <tr
-                            key={item.id}
-                            className="border-b border-[var(--color-beige)] last:border-b-0 bg-[var(--color-blanco)] hover:bg-[var(--color-marfil)] transition-colors"
-                          >
-                            <td className="py-3 px-3">
-                              <p className="font-medium text-[var(--color-carbon)]">
-                                {item.nombre}
-                              </p>
-                              <p className="text-xs text-[var(--color-bordo-sec)]">
-                                {item.categoria}
-                              </p>
-                            </td>
-                            <td className="py-3 px-2.5 font-semibold text-[var(--color-carbon)] tabular-nums">
-                              {item.stockCiudadVieja}
-                            </td>
-                            <td className="py-3 px-2.5 font-semibold text-[var(--color-carbon)] tabular-nums">
-                              {item.stockCentro}
-                            </td>
-                            <td className="py-3 px-2.5">
-                              {renderIndicadorEstado(stockEnVista, item.stockMinimo)}
-                            </td>
-                            <td className="py-3 px-3 text-right whitespace-nowrap space-x-1.5">
-                              <button
-                                type="button"
-                                onClick={() => abrirVentanaOperacion(item)}
-                                className="btn-primario px-2.5 py-1 text-xs font-medium cursor-pointer"
-                              >
-                                Operar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  ajustarRapidoSucursal(item.id, sucursalAjusteRapido, -1)
-                                }
-                                className="rounded-lg border border-[var(--color-beige)] bg-[var(--color-marfil)] px-2 py-1 text-xs font-medium text-[var(--color-carbon)] hover:bg-[var(--color-rosa)] tabular-nums cursor-pointer"
-                              >
-                                -1
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  ajustarRapidoSucursal(item.id, sucursalAjusteRapido, 1)
-                                }
-                                className="rounded-lg border border-[var(--color-beige)] bg-[var(--color-marfil)] px-2 py-1 text-xs font-medium text-[var(--color-carbon)] hover:bg-[var(--color-rosa)] tabular-nums cursor-pointer"
-                              >
-                                +1
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => empezarEdicion(item)}
-                                className="btn-secundario px-2.5 py-1 text-xs font-medium cursor-pointer"
-                              >
-                                Editar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => eliminarProducto(item.id)}
-                                style={{
-                                  backgroundColor: "var(--estado-agotado-bg)",
-                                  color: "var(--estado-agotado-tx)",
-                                }}
-                                className="rounded-lg px-2.5 py-1 text-xs font-medium hover:opacity-90 cursor-pointer"
-                              >
-                                Eliminar
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </section>
-        </main>
-      </div>
-
-      {/* Ventana modal por artículo */}
-      {productoOperando && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-carbon)]/45 p-4"
-          onClick={cerrarVentanaOperacion}
-        >
-          <div
-            className="panel-card w-full max-w-md p-6 shadow-lg space-y-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-4 border-b border-[var(--color-beige)] pb-4">
-              <div>
-                <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--color-bordo-sec)]">
-                  Operación por artículo
-                </span>
-                <h2 className="mt-0.5 text-lg font-semibold text-[var(--color-bordo)]">
-                  {productoOperando.nombre}
-                </h2>
-                <p className="mt-1 text-xs text-[var(--color-carbon)]/80 tabular-nums">
-                  Ciudad Vieja:{" "}
-                  <strong className="text-[var(--color-carbon)]">
-                    {productoOperando.stockCiudadVieja}
-                  </strong>{" "}
-                  · Centro:{" "}
-                  <strong className="text-[var(--color-carbon)]">
-                    {productoOperando.stockCentro}
-                  </strong>{" "}
-                  · Mínimo:{" "}
-                  <strong className="text-[var(--color-carbon)]">
-                    {productoOperando.stockMinimo}
-                  </strong>
-                </p>
-              </div>
+        {/* Historial de movimientos */}
+        <section className="space-y-3 rounded-lg border border-neutral-300 bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-bold">Historial de movimientos</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={filtroTipo}
+                onChange={(e) => setFiltroTipo(e.target.value)}
+                className="rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-sm"
+              >
+                <option value="todos">Todos los movimientos</option>
+                <option value="ingreso">Ingreso</option>
+                <option value="salida">Salida</option>
+                <option value="transferencia">Transferencia</option>
+                <option value="actualizacion">Actualización de stock</option>
+                <option value="baja">Baja / Eliminación</option>
+              </select>
               <button
                 type="button"
-                onClick={cerrarVentanaOperacion}
-                className="btn-secundario px-2.5 py-1 text-xs font-medium cursor-pointer"
+                onClick={exportarCsv}
+                className="rounded-lg bg-neutral-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-neutral-800"
               >
-                Cerrar
+                Exportar CSV
               </button>
             </div>
-
-            <form onSubmit={handleEjecutarMovimiento} className="space-y-4">
-              <div className="grid grid-cols-2 gap-2">
-                {(
-                  [
-                    { id: "ingreso", label: "Ingreso (+)" },
-                    { id: "salida", label: "Salida (-)" },
-                    { id: "transferencia", label: "Transferencia" },
-                    { id: "actualizacion", label: "Conteo / Act." },
-                  ] as { id: TipoMovimiento; label: string }[]
-                ).map((t) => {
-                  const seleccionado = tipoMov === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => {
-                        setTipoMov(t.id);
-                        setMensajeMov(null);
-                        setErrorMov(false);
-                      }}
-                      className={`rounded-lg px-2.5 py-2 text-xs font-medium transition cursor-pointer ${
-                        seleccionado
-                          ? "bg-[var(--color-bordo-sec)] text-[var(--color-blanco)]"
-                          : "bg-[var(--color-marfil)] text-[var(--color-carbon)] border border-[var(--color-beige)] hover:bg-[var(--color-rosa)]"
-                      }`}
-                    >
-                      {t.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {tipoMov === "transferencia" ? (
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label
-                      className="block text-xs font-medium text-[var(--color-carbon)]"
-                      htmlFor="modal-origen"
-                    >
-                      Desde sucursal
-                    </label>
-                    <select
-                      id="modal-origen"
-                      value={sucursalOrigen}
-                      onChange={(e) => setSucursalOrigen(e.target.value as Sucursal)}
-                      className="campo-entrada w-full px-3 py-2 text-sm"
-                    >
-                      <option value="Ciudad Vieja">Ciudad Vieja</option>
-                      <option value="Centro">Centro</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1">
-                    <label
-                      className="block text-xs font-medium text-[var(--color-carbon)]"
-                      htmlFor="modal-destino"
-                    >
-                      Hacia sucursal
-                    </label>
-                    <select
-                      id="modal-destino"
-                      value={sucursalDestino}
-                      onChange={(e) => setSucursalDestino(e.target.value as Sucursal)}
-                      className="campo-entrada w-full px-3 py-2 text-sm"
-                    >
-                      <option value="Centro">Centro</option>
-                      <option value="Ciudad Vieja">Ciudad Vieja</option>
-                    </select>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  <label
-                    className="block text-xs font-medium text-[var(--color-carbon)]"
-                    htmlFor="modal-suc"
-                  >
-                    Sucursal
-                  </label>
-                  <select
-                    id="modal-suc"
-                    value={sucursalMov}
-                    onChange={(e) => setSucursalMov(e.target.value as Sucursal)}
-                    className="campo-entrada w-full px-3 py-2 text-sm"
-                  >
-                    <option value="Ciudad Vieja">Ciudad Vieja</option>
-                    <option value="Centro">Centro</option>
-                  </select>
-                </div>
-              )}
-
-              <div className="space-y-1">
-                <label
-                  className="block text-xs font-medium text-[var(--color-carbon)]"
-                  htmlFor="modal-cant"
-                >
-                  {tipoMov === "actualizacion"
-                    ? "Cantidad real contada en el local"
-                    : "Cantidad de unidades"}
-                </label>
-                <input
-                  id="modal-cant"
-                  type="number"
-                  min="0"
-                  value={cantidadMov}
-                  onChange={(e) => setCantidadMov(e.target.value)}
-                  placeholder={tipoMov === "actualizacion" ? "Ej. 12" : "Ej. 5"}
-                  autoFocus
-                  className="campo-entrada w-full px-3 py-2 text-sm tabular-nums"
-                />
-              </div>
-
-              {mensajeMov && (
-                <p
-                  style={{
-                    backgroundColor: errorMov ? "var(--estado-agotado-bg)" : "var(--estado-ok-bg)",
-                    color: errorMov ? "var(--estado-agotado-tx)" : "var(--estado-ok-tx)",
-                  }}
-                  className="rounded-lg px-3 py-2 text-xs font-medium"
-                >
-                  {mensajeMov}
-                </p>
-              )}
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={cerrarVentanaOperacion}
-                  className="btn-secundario px-4 py-2 text-xs font-medium cursor-pointer"
-                >
-                  Listo
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primario px-4 py-2 text-xs font-medium cursor-pointer"
-                >
-                  Confirmar movimiento
-                </button>
-              </div>
-            </form>
           </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-neutral-200 text-xs text-neutral-600">
+                  <th className="py-2 pr-3">Día y hora</th>
+                  <th className="px-3 py-2">Tipo</th>
+                  <th className="px-3 py-2">Artículo</th>
+                  <th className="px-3 py-2">Sucursal</th>
+                  <th className="px-3 py-2">Quien hizo el cambio</th>
+                  <th className="px-3 py-2">Cantidad</th>
+                  <th className="py-2 pl-3">Detalle</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-100">
+                {movimientosFiltrados.map((m) => (
+                  <tr key={m.id} className="hover:bg-neutral-50">
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      {formatearFechaHoraUY(m.fechaIso)}
+                    </td>
+                    <td className="px-3 py-2.5 capitalize">
+                      {m.tipo === "actualizacion" ? "Actualización" : m.tipo}
+                    </td>
+                    <td className="px-3 py-2.5 font-medium">
+                      {m.articuloNombre}
+                    </td>
+                    <td className="px-3 py-2.5">{m.sucursal}</td>
+                    <td className="px-3 py-2.5">{m.responsable}</td>
+                    <td className="px-3 py-2.5">{m.cantidad}</td>
+                    <td className="py-2.5 pl-3 text-neutral-700">{m.detalle}</td>
+                  </tr>
+                ))}
+                {movimientosFiltrados.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-4 text-neutral-500">
+                      Todavía no hay movimientos registrados.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      {/* Modal limpio para Ingreso, Salida o Transferir */}
+      {operacionActiva && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setOperacionActiva(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={confirmarOperacion}
+            className="w-full max-w-md space-y-4 rounded-lg border border-neutral-300 bg-white p-6 shadow-lg"
+          >
+            <div>
+              <p className="text-xs font-semibold uppercase text-neutral-500">
+                {operacionActiva.tipo}
+              </p>
+              <h3 className="text-lg font-bold">
+                {operacionActiva.articulo.nombre}
+              </h3>
+              <p className="text-xs text-neutral-600">
+                Ciudad Vieja: {operacionActiva.articulo.stockCiudadVieja} ·
+                Centro: {operacionActiva.articulo.stockCentro} · Opera:{" "}
+                <strong>{obtenerResponsable()}</strong>
+              </p>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-neutral-700">
+                {operacionActiva.tipo === "transferencia"
+                  ? "Sucursal de origen (descuenta de aquí)"
+                  : "Sucursal"}
+              </label>
+              <select
+                value={localOperacion}
+                onChange={(e) => setLocalOperacion(e.target.value as LocalId)}
+                className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="Ciudad Vieja">Ciudad Vieja</option>
+                <option value="Centro">Centro</option>
+              </select>
+            </div>
+
+            {operacionActiva.tipo === "transferencia" && (
+              <p className="rounded-md bg-neutral-100 px-3 py-2 text-xs text-neutral-700">
+                Destino:{" "}
+                <strong>
+                  {localOperacion === "Ciudad Vieja"
+                    ? "Centro"
+                    : "Ciudad Vieja"}
+                </strong>
+              </p>
+            )}
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-neutral-700">
+                Cantidad
+              </label>
+              <input
+                ref={inputCantidadRef}
+                type="number"
+                min={1}
+                step={1}
+                value={cantidadOperacion}
+                onChange={(e) => setCantidadOperacion(e.target.value)}
+                className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setOperacionActiva(null)}
+                className="rounded-lg border border-neutral-300 px-4 py-2 text-xs font-medium"
+              >
+                Cancelar (Esc)
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-neutral-900 px-4 py-2 text-xs font-semibold text-white"
+              >
+                Confirmar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {actualizacionActiva && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Actualizar stock de ${actualizacionActiva.nombre}`}
+          onClick={() => setActualizacionActiva(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={confirmarActualizacion}
+            className="w-full max-w-md space-y-4 rounded-lg border border-neutral-300 bg-white p-6 shadow-lg"
+          >
+            <div>
+              <p className="text-xs font-semibold uppercase text-neutral-500">
+                Actualizar stock
+              </p>
+              <h3 className="text-lg font-bold">
+                {actualizacionActiva.nombre}
+              </h3>
+              <p className="text-xs text-neutral-600">
+                Opera: <strong>{obtenerResponsable()}</strong>
+              </p>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-neutral-700">
+                Sucursal
+              </label>
+              <select
+                value={localActualizacion}
+                onChange={(e) => {
+                  const sucursal = e.target.value as LocalId;
+                  setLocalActualizacion(sucursal);
+                  setCantidadActualizacion(
+                    String(
+                      sucursal === "Ciudad Vieja"
+                        ? actualizacionActiva.stockCiudadVieja
+                        : actualizacionActiva.stockCentro
+                    )
+                  );
+                }}
+                className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="Ciudad Vieja">Ciudad Vieja</option>
+                <option value="Centro">Centro</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-neutral-700">
+                Stock confirmado
+              </label>
+              <input
+                ref={inputCantidadRef}
+                type="number"
+                min={0}
+                step={1}
+                value={cantidadActualizacion}
+                onChange={(e) => setCantidadActualizacion(e.target.value)}
+                className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setActualizacionActiva(null)}
+                className="rounded-lg border border-neutral-300 px-4 py-2 text-xs font-medium"
+              >
+                Cancelar (Esc)
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-neutral-900 px-4 py-2 text-xs font-semibold text-white"
+              >
+                Confirmar actualización
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
